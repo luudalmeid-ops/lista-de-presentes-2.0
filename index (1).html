@@ -1,189 +1,329 @@
-/**
- * LISTA DE PRESENTES — BACKEND (Google Apps Script)
- * ---------------------------------------------------
- * Este script transforma sua planilha do Google Sheets em uma "API"
- * que o site HTML consegue ler e escrever.
- *
- * COMO INSTALAR:
- * 1. Abra a planilha "lista_de_presentes" no Google Sheets.
- * 2. Vá em Extensões > Apps Script.
- * 3. Apague o conteúdo padrão e cole este arquivo inteiro.
- * 4. Ajuste a constante SHEET_NAME abaixo se o nome da aba for diferente.
- * 5. Clique em "Implantar" > "Nova implantação".
- *    - Tipo: "App da Web"
- *    - Executar como: "Eu" (sua conta)
- *    - Quem pode acessar: "Qualquer pessoa"
- * 6. Copie a URL gerada (termina em /exec) — é essa URL que vai no site (index.html).
- * 7. Toda vez que você editar o script, crie uma NOVA implantação
- *    (ou gerencie implantações > editar > nova versão) para as mudanças valerem.
- */
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lista de Presentes</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --roxo: #7c3aed;
+    --roxo-escuro: #5b21b6;
+    --roxo-claro: #f3eefe;
+    --verde: #059669;
+    --verde-claro: #d1fae5;
+    --texto: #1e1b4b;
+    --texto-suave: #6b7280;
+    --borda: #e9e5f5;
+    --bg: #fdfcff;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;
+    font-family:'DM Sans',sans-serif;
+    background:var(--bg);
+    color:var(--texto);
+    min-height:100vh;
+  }
+  main{max-width:720px;margin:0 auto;padding:28px 16px 80px}
 
-// ===================== CONFIGURAÇÃO =====================
-const SHEET_NAME = 'Lista de Presentes'; // nome exato da aba na planilha
+  header{
+    display:flex;flex-direction:column;gap:14px;
+    border-bottom:1px solid var(--borda);
+    padding-bottom:18px;margin-bottom:22px;
+  }
+  h1{margin:0;font-size:26px;font-weight:800;display:flex;align-items:center;gap:10px}
+  #counter{font-size:14px;color:var(--texto-suave);margin-top:2px}
 
-// Colunas esperadas na planilha, nesta ordem (linha 1 = cabeçalho):
-// A: ID | B: Presente | C: Descrição | D: Imagem | E: Link Produto
-// F: Categoria | G: Valor | H: Status | I: Reservado Por | J: Data Reserva
-const COL = {
-  ID: 1,
-  PRESENTE: 2,
-  DESCRICAO: 3,
-  IMAGEM: 4,
-  LINK: 5,
-  CATEGORIA: 6,
-  VALOR: 7,
-  STATUS: 8,
-  RESERVADO_POR: 9,
-  DATA_RESERVA: 10
-};
+  .filtros{display:flex;gap:8px;flex-wrap:wrap}
+  .filtro-btn{
+    border:none;background:#f2f0fa;color:#4b4570;
+    padding:7px 16px;border-radius:999px;font-size:13px;font-weight:600;
+    cursor:pointer;transition:.15s;
+  }
+  .filtro-btn.active{background:var(--roxo);color:#fff}
+  .filtro-btn:not(.active):hover{background:#e6e1f7}
 
-const STATUS_DISPONIVEL = 'Disponível';
-const STATUS_RESERVADO = 'Reservado';
+  #status-msg{
+    display:none;
+    background:var(--roxo-claro);color:var(--roxo-escuro);
+    padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:16px;
+  }
+  #status-msg.show{display:block}
+  #status-msg.erro{background:#fee2e2;color:#991b1b}
 
-// ===================== ENDPOINTS =====================
+  #lista{display:flex;flex-direction:column;gap:12px}
 
-/**
- * GET — devolve a lista completa de presentes em JSON.
- * Usado pelo site para montar a página.
- */
-function doGet(e) {
-  const sheet = getSheet_();
-  const data = sheet.getDataRange().getValues();
-  const rows = data.slice(1); // remove cabeçalho
+  .card{
+    display:flex;gap:14px;
+    background:#fff;border:1px solid var(--borda);border-radius:14px;
+    padding:14px;box-shadow:0 1px 2px rgba(30,27,75,.04);
+    animation:entrar .25s ease-out;
+  }
+  @keyframes entrar{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+  .card.reservado{background:#faf9fd;opacity:.65}
 
-  const gifts = rows
-    .filter(row => row[COL.ID - 1] !== '') // ignora linhas vazias
-    .map(row => ({
-      id: row[COL.ID - 1],
-      presente: row[COL.PRESENTE - 1],
-      descricao: row[COL.DESCRICAO - 1],
-      imagem: row[COL.IMAGEM - 1],
-      link: row[COL.LINK - 1],
-      categoria: row[COL.CATEGORIA - 1],
-      valor: row[COL.VALOR - 1],
-      status: row[COL.STATUS - 1] || STATUS_DISPONIVEL,
-      reservadoPor: row[COL.RESERVADO_POR - 1],
-      dataReserva: row[COL.DATA_RESERVA - 1]
-    }));
-
-  return jsonOutput_({ ok: true, gifts: gifts });
-}
-
-/**
- * POST — recebe ações do site: reservar ou cancelar reserva.
- * As reservas são ANÔNIMAS: o site não envia (e o backend não grava)
- * nenhum nome de quem reservou.
- * Corpo esperado (JSON como texto):
- *   { "action": "reserve", "id": "b1" }
- *   { "action": "unreserve", "id": "b1", "adminKey": "SUACHAVE" }
- */
-function doPost(e) {
-  let payload;
-  try {
-    payload = JSON.parse(e.postData.contents);
-  } catch (err) {
-    return jsonOutput_({ ok: false, error: 'JSON inválido.' });
+  .capa{width:76px;height:106px;object-fit:cover;border-radius:8px;flex-shrink:0;background:#eee}
+  .capa-placeholder{
+    width:76px;height:106px;border-radius:8px;flex-shrink:0;
+    display:flex;align-items:center;justify-content:center;font-size:28px;
+    background:linear-gradient(135deg,#e9d5ff,#c4b5fd);
   }
 
-  const action = payload.action;
+  .card-info{flex:1;min-width:0;display:flex;flex-direction:column}
+  .card-nome{font-weight:700;font-size:15px;line-height:1.35;margin:0}
+  .card-valor{font-size:13px;margin:4px 0 0;color:var(--verde);font-weight:600}
+  .card-valor.indisponivel{color:#9ca3af;font-style:italic;font-weight:400}
+  .card-acoes{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 
-  if (action === 'reserve') {
-    return reserveGift_(payload.id);
+  .btn{
+    display:inline-flex;align-items:center;gap:6px;
+    font-size:12.5px;font-weight:700;border:none;border-radius:9px;
+    padding:8px 14px;cursor:pointer;text-decoration:none;transition:.15s;
   }
-  if (action === 'unreserve') {
-    return unreserveGift_(payload.id, payload.adminKey);
-  }
-
-  return jsonOutput_({ ok: false, error: 'Ação desconhecida.' });
-}
-
-// ===================== LÓGICA =====================
-
-function reserveGift_(id) {
-  if (!id) {
-    return jsonOutput_({ ok: false, error: 'Item inválido.' });
-  }
-
-  // Trava para impedir que duas pessoas reservem o mesmo item ao mesmo tempo
-  const lock = LockService.getScriptLock();
-  const gotLock = lock.tryLock(10000); // espera até 10s
-  if (!gotLock) {
-    return jsonOutput_({ ok: false, error: 'Sistema ocupado, tente novamente em instantes.' });
+  .btn-comprar{background:var(--roxo);color:#fff}
+  .btn-comprar:hover{background:var(--roxo-escuro)}
+  .btn-reservar{background:var(--verde);color:#fff}
+  .btn-reservar:hover{background:#047857}
+  .btn-reservar:disabled{opacity:.6;cursor:wait}
+  .tag-reservado{
+    background:var(--verde-claro);color:#065f46;padding:8px 14px;
+    border-radius:9px;font-size:12.5px;font-weight:700;
   }
 
-  try {
-    const sheet = getSheet_();
-    const data = sheet.getDataRange().getValues();
+  #empty{text-align:center;padding:60px 20px;color:var(--texto-suave)}
+  #empty .emoji{font-size:38px;margin-bottom:8px}
 
-    for (let r = 1; r < data.length; r++) {
-      if (String(data[r][COL.ID - 1]) === String(id)) {
-        const statusAtual = data[r][COL.STATUS - 1];
+  /* Modal de reserva */
+  .overlay{
+    position:fixed;inset:0;background:rgba(30,27,75,.45);
+    display:none;align-items:center;justify-content:center;padding:20px;z-index:50;
+  }
+  .overlay.show{display:flex}
+  .modal{
+    background:#fff;border-radius:16px;padding:24px;max-width:360px;width:100%;
+    box-shadow:0 20px 40px rgba(0,0,0,.2);
+  }
+  .modal h3{margin:0 0 4px;font-size:17px}
+  .modal p{margin:0 0 16px;font-size:13.5px;color:var(--texto-suave)}
+  .modal input{
+    width:100%;padding:10px 12px;border:1.5px solid var(--borda);border-radius:9px;
+    font-size:14px;font-family:inherit;margin-bottom:14px;
+  }
+  .modal input:focus{outline:none;border-color:var(--roxo)}
+  .modal-btns{display:flex;gap:8px;justify-content:flex-end}
+  .btn-cancelar{background:#f2f0fa;color:#4b4570}
+  .btn-cancelar:hover{background:#e6e1f7}
 
-        if (statusAtual === STATUS_RESERVADO) {
-          return jsonOutput_({ ok: false, error: 'Este item já foi reservado por outra pessoa.' });
-        }
+  #loading{text-align:center;padding:60px 0;color:var(--texto-suave);font-size:14px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>🎁 Lista de Presentes</h1>
+      <div id="counter"></div>
+    </div>
+    <div class="filtros">
+      <button class="filtro-btn active" data-filtro="all">Todos</button>
+      <button class="filtro-btn" data-filtro="available">Disponíveis</button>
+      <button class="filtro-btn" data-filtro="reserved">Reservados</button>
+    </div>
+  </header>
 
-        const rowNumber = r + 1; // +1 porque getDataRange inclui cabeçalho e é 1-indexado
-        sheet.getRange(rowNumber, COL.STATUS).setValue(STATUS_RESERVADO);
-        // Reserva anônima: a coluna "Reservado Por" fica em branco de propósito.
-        sheet.getRange(rowNumber, COL.DATA_RESERVA).setValue(new Date());
+  <div id="status-msg"></div>
+  <div id="loading">Carregando presentes…</div>
+  <div id="lista"></div>
+  <div id="empty" style="display:none">
+    <div class="emoji">🎁</div>
+    <p>Nenhum presente encontrado.</p>
+  </div>
+</main>
 
-        return jsonOutput_({ ok: true, id: id, status: STATUS_RESERVADO });
+<div class="overlay" id="overlay">
+  <div class="modal">
+    <h3>Reservar presente</h3>
+    <p id="modal-nome-presente"></p>
+    <input type="text" id="input-nome" placeholder="Seu nome" maxlength="60">
+    <div class="modal-btns">
+      <button class="btn btn-cancelar" id="btn-cancelar">Cancelar</button>
+      <button class="btn btn-reservar" id="btn-confirmar">Confirmar reserva</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  // =====================================================================
+  // CONFIGURAÇÃO — cole aqui a URL do seu Apps Script (termina em /exec)
+  // =====================================================================
+  const API_URL = 'https://script.google.com/macros/s/AKfycbzqUDYPhDkT6Xo9ah0d6_TOa44deDY8u1v8bThVlTV0kv7qjqm-6jLyQgUTfgvq2vVl/exec';
+
+  // Atualiza a lista automaticamente a cada 20s, para refletir reservas
+  // feitas por outras pessoas sem precisar recarregar a página manualmente.
+  const POLL_MS = 20000;
+
+  let gifts = [];
+  let filtro = 'all';
+  let giftSelecionado = null;
+
+  const listaEl = document.getElementById('lista');
+  const emptyEl = document.getElementById('empty');
+  const loadingEl = document.getElementById('loading');
+  const counterEl = document.getElementById('counter');
+  const statusMsg = document.getElementById('status-msg');
+  const overlay = document.getElementById('overlay');
+  const inputNome = document.getElementById('input-nome');
+  const modalNomePresente = document.getElementById('modal-nome-presente');
+
+  document.querySelectorAll('.filtro-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      filtro = btn.dataset.filtro;
+      document.querySelectorAll('.filtro-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      render();
+    });
+  });
+
+  function mostrarMensagem(texto, erro) {
+    statusMsg.textContent = texto;
+    statusMsg.className = 'show' + (erro ? ' erro' : '');
+    setTimeout(() => statusMsg.classList.remove('show'), 4000);
+  }
+
+  async function carregarPresentes(silencioso) {
+    try {
+      const res = await fetch(API_URL, { method: 'GET' });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || 'Erro ao carregar dados.');
+      gifts = data.gifts;
+      loadingEl.style.display = 'none';
+      render();
+    } catch (err) {
+      if (!silencioso) {
+        loadingEl.textContent = 'Não foi possível carregar a lista. Verifique a URL da API no código.';
       }
+      console.error(err);
     }
-
-    return jsonOutput_({ ok: false, error: 'Item não encontrado.' });
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function unreserveGift_(id, adminKey) {
-  // Proteção simples: só permite cancelar reserva com a chave de administrador correta.
-  // Defina sua chave em Arquivo > Propriedades do projeto > Propriedades do script,
-  // com a chave ADMIN_KEY. Isso evita hardcodar a senha no código.
-  const expectedKey = PropertiesService.getScriptProperties().getProperty('ADMIN_KEY');
-
-  if (!expectedKey || adminKey !== expectedKey) {
-    return jsonOutput_({ ok: false, error: 'Chave de administrador inválida.' });
   }
 
-  const lock = LockService.getScriptLock();
-  lock.tryLock(10000);
+  function render() {
+    const visiveis = gifts.filter(g => {
+      if (filtro === 'available') return g.status !== 'Reservado';
+      if (filtro === 'reserved') return g.status === 'Reservado';
+      return true;
+    });
 
-  try {
-    const sheet = getSheet_();
-    const data = sheet.getDataRange().getValues();
+    const totalReservado = gifts.filter(g => g.status === 'Reservado').length;
+    counterEl.textContent = `${totalReservado} reservado${totalReservado !== 1 ? 's' : ''} / ${gifts.length} ite${gifts.length !== 1 ? 'ns' : 'm'}`;
 
-    for (let r = 1; r < data.length; r++) {
-      if (String(data[r][COL.ID - 1]) === String(id)) {
-        const rowNumber = r + 1;
-        sheet.getRange(rowNumber, COL.STATUS).setValue(STATUS_DISPONIVEL);
-        sheet.getRange(rowNumber, COL.RESERVADO_POR).setValue('');
-        sheet.getRange(rowNumber, COL.DATA_RESERVA).setValue('');
-        return jsonOutput_({ ok: true, id: id, status: STATUS_DISPONIVEL });
+    listaEl.innerHTML = '';
+    emptyEl.style.display = visiveis.length ? 'none' : 'block';
+
+    visiveis.forEach(g => listaEl.appendChild(criarCard(g)));
+  }
+
+  function criarCard(g) {
+    const reservado = g.status === 'Reservado';
+    const div = document.createElement('div');
+    div.className = 'card' + (reservado ? ' reservado' : '');
+
+    const capaHtml = g.imagem
+      ? `<img class="capa" src="${escapeHtml(g.imagem)}" alt="${escapeHtml(g.presente)}" loading="lazy">`
+      : `<div class="capa-placeholder">🎁</div>`;
+
+    const temValor = g.valor && String(g.valor).trim() !== '';
+    const valorHtml = temValor
+      ? `<p class="card-valor">${escapeHtml(g.valor)}</p>`
+      : `<p class="card-valor indisponivel">Valor não informado</p>`;
+
+    const comprarHtml = g.link
+      ? `<a class="btn btn-comprar" href="${escapeHtml(g.link)}" target="_blank" rel="noopener noreferrer">Comprar</a>`
+      : '';
+
+    const acaoHtml = reservado
+      ? `<span class="tag-reservado">✓ Reservado${g.reservadoPor ? ' por ' + escapeHtml(g.reservadoPor) : ''}</span>`
+      : `<button class="btn btn-reservar" data-id="${g.id}">Reservar</button>`;
+
+    div.innerHTML = `
+      ${capaHtml}
+      <div class="card-info">
+        <p class="card-nome">${escapeHtml(g.presente)}</p>
+        ${valorHtml}
+        <div class="card-acoes">${comprarHtml}${acaoHtml}</div>
+      </div>`;
+
+    if (!reservado) {
+      div.querySelector('.btn-reservar').addEventListener('click', () => abrirModal(g));
+    }
+    return div;
+  }
+
+  function abrirModal(g) {
+    giftSelecionado = g;
+    modalNomePresente.textContent = `"${g.presente}" — informe seu nome para confirmar.`;
+    inputNome.value = '';
+    overlay.classList.add('show');
+    setTimeout(() => inputNome.focus(), 50);
+  }
+
+  function fecharModal() {
+    overlay.classList.remove('show');
+    giftSelecionado = null;
+  }
+
+  document.getElementById('btn-cancelar').addEventListener('click', fecharModal);
+  overlay.addEventListener('click', e => { if (e.target === overlay) fecharModal(); });
+
+  document.getElementById('btn-confirmar').addEventListener('click', confirmarReserva);
+  inputNome.addEventListener('keydown', e => { if (e.key === 'Enter') confirmarReserva(); });
+
+  async function confirmarReserva() {
+    const nome = inputNome.value.trim();
+    if (!nome) {
+      inputNome.style.borderColor = '#dc2626';
+      return;
+    }
+    if (!giftSelecionado) return;
+
+    const btn = document.getElementById('btn-confirmar');
+    btn.disabled = true;
+    btn.textContent = 'Reservando…';
+
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'reserve', id: giftSelecionado.id, nome })
+      });
+      const data = await res.json();
+
+      if (!data.ok) {
+        mostrarMensagem(data.error || 'Não foi possível reservar este item.', true);
+        await carregarPresentes(true); // sincroniza, pode já ter sido reservado por outra pessoa
+      } else {
+        mostrarMensagem('Presente reservado com sucesso! 🎉', false);
+        await carregarPresentes(true);
       }
+    } catch (err) {
+      mostrarMensagem('Erro de conexão. Tente novamente.', true);
+      console.error(err);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Confirmar reserva';
+      fecharModal();
     }
-
-    return jsonOutput_({ ok: false, error: 'Item não encontrado.' });
-  } finally {
-    lock.releaseLock();
   }
-}
 
-// ===================== UTILITÁRIOS =====================
-
-function getSheet_() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(SHEET_NAME);
-  if (!sheet) {
-    throw new Error('Aba "' + SHEET_NAME + '" não encontrada. Verifique o nome em SHEET_NAME.');
+  function escapeHtml(str) {
+    const d = document.createElement('div');
+    d.textContent = str == null ? '' : String(str);
+    return d.innerHTML;
   }
-  return sheet;
-}
 
-function jsonOutput_(obj) {
-  return ContentService
-    .createTextOutput(JSON.stringify(obj))
-    .setMimeType(ContentService.MimeType.JSON);
-}
+  // Inicialização
+  carregarPresentes(false);
+  setInterval(() => carregarPresentes(true), POLL_MS);
+</script>
+</body>
+</html>
