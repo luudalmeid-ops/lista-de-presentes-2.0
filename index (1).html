@@ -1,0 +1,189 @@
+/**
+ * LISTA DE PRESENTES — BACKEND (Google Apps Script)
+ * ---------------------------------------------------
+ * Este script transforma sua planilha do Google Sheets em uma "API"
+ * que o site HTML consegue ler e escrever.
+ *
+ * COMO INSTALAR:
+ * 1. Abra a planilha "lista_de_presentes" no Google Sheets.
+ * 2. Vá em Extensões > Apps Script.
+ * 3. Apague o conteúdo padrão e cole este arquivo inteiro.
+ * 4. Ajuste a constante SHEET_NAME abaixo se o nome da aba for diferente.
+ * 5. Clique em "Implantar" > "Nova implantação".
+ *    - Tipo: "App da Web"
+ *    - Executar como: "Eu" (sua conta)
+ *    - Quem pode acessar: "Qualquer pessoa"
+ * 6. Copie a URL gerada (termina em /exec) — é essa URL que vai no site (index.html).
+ * 7. Toda vez que você editar o script, crie uma NOVA implantação
+ *    (ou gerencie implantações > editar > nova versão) para as mudanças valerem.
+ */
+
+// ===================== CONFIGURAÇÃO =====================
+const SHEET_NAME = 'Lista de Presentes'; // nome exato da aba na planilha
+
+// Colunas esperadas na planilha, nesta ordem (linha 1 = cabeçalho):
+// A: ID | B: Presente | C: Descrição | D: Imagem | E: Link Produto
+// F: Categoria | G: Valor | H: Status | I: Reservado Por | J: Data Reserva
+const COL = {
+  ID: 1,
+  PRESENTE: 2,
+  DESCRICAO: 3,
+  IMAGEM: 4,
+  LINK: 5,
+  CATEGORIA: 6,
+  VALOR: 7,
+  STATUS: 8,
+  RESERVADO_POR: 9,
+  DATA_RESERVA: 10
+};
+
+const STATUS_DISPONIVEL = 'Disponível';
+const STATUS_RESERVADO = 'Reservado';
+
+// ===================== ENDPOINTS =====================
+
+/**
+ * GET — devolve a lista completa de presentes em JSON.
+ * Usado pelo site para montar a página.
+ */
+function doGet(e) {
+  const sheet = getSheet_();
+  const data = sheet.getDataRange().getValues();
+  const rows = data.slice(1); // remove cabeçalho
+
+  const gifts = rows
+    .filter(row => row[COL.ID - 1] !== '') // ignora linhas vazias
+    .map(row => ({
+      id: row[COL.ID - 1],
+      presente: row[COL.PRESENTE - 1],
+      descricao: row[COL.DESCRICAO - 1],
+      imagem: row[COL.IMAGEM - 1],
+      link: row[COL.LINK - 1],
+      categoria: row[COL.CATEGORIA - 1],
+      valor: row[COL.VALOR - 1],
+      status: row[COL.STATUS - 1] || STATUS_DISPONIVEL,
+      reservadoPor: row[COL.RESERVADO_POR - 1],
+      dataReserva: row[COL.DATA_RESERVA - 1]
+    }));
+
+  return jsonOutput_({ ok: true, gifts: gifts });
+}
+
+/**
+ * POST — recebe ações do site: reservar ou cancelar reserva.
+ * As reservas são ANÔNIMAS: o site não envia (e o backend não grava)
+ * nenhum nome de quem reservou.
+ * Corpo esperado (JSON como texto):
+ *   { "action": "reserve", "id": "b1" }
+ *   { "action": "unreserve", "id": "b1", "adminKey": "SUACHAVE" }
+ */
+function doPost(e) {
+  let payload;
+  try {
+    payload = JSON.parse(e.postData.contents);
+  } catch (err) {
+    return jsonOutput_({ ok: false, error: 'JSON inválido.' });
+  }
+
+  const action = payload.action;
+
+  if (action === 'reserve') {
+    return reserveGift_(payload.id);
+  }
+  if (action === 'unreserve') {
+    return unreserveGift_(payload.id, payload.adminKey);
+  }
+
+  return jsonOutput_({ ok: false, error: 'Ação desconhecida.' });
+}
+
+// ===================== LÓGICA =====================
+
+function reserveGift_(id) {
+  if (!id) {
+    return jsonOutput_({ ok: false, error: 'Item inválido.' });
+  }
+
+  // Trava para impedir que duas pessoas reservem o mesmo item ao mesmo tempo
+  const lock = LockService.getScriptLock();
+  const gotLock = lock.tryLock(10000); // espera até 10s
+  if (!gotLock) {
+    return jsonOutput_({ ok: false, error: 'Sistema ocupado, tente novamente em instantes.' });
+  }
+
+  try {
+    const sheet = getSheet_();
+    const data = sheet.getDataRange().getValues();
+
+    for (let r = 1; r < data.length; r++) {
+      if (String(data[r][COL.ID - 1]) === String(id)) {
+        const statusAtual = data[r][COL.STATUS - 1];
+
+        if (statusAtual === STATUS_RESERVADO) {
+          return jsonOutput_({ ok: false, error: 'Este item já foi reservado por outra pessoa.' });
+        }
+
+        const rowNumber = r + 1; // +1 porque getDataRange inclui cabeçalho e é 1-indexado
+        sheet.getRange(rowNumber, COL.STATUS).setValue(STATUS_RESERVADO);
+        // Reserva anônima: a coluna "Reservado Por" fica em branco de propósito.
+        sheet.getRange(rowNumber, COL.DATA_RESERVA).setValue(new Date());
+
+        return jsonOutput_({ ok: true, id: id, status: STATUS_RESERVADO });
+      }
+    }
+
+    return jsonOutput_({ ok: false, error: 'Item não encontrado.' });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function unreserveGift_(id, adminKey) {
+  // Proteção simples: só permite cancelar reserva com a chave de administrador correta.
+  // Defina sua chave em Arquivo > Propriedades do projeto > Propriedades do script,
+  // com a chave ADMIN_KEY. Isso evita hardcodar a senha no código.
+  const expectedKey = PropertiesService.getScriptProperties().getProperty('ADMIN_KEY');
+
+  if (!expectedKey || adminKey !== expectedKey) {
+    return jsonOutput_({ ok: false, error: 'Chave de administrador inválida.' });
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.tryLock(10000);
+
+  try {
+    const sheet = getSheet_();
+    const data = sheet.getDataRange().getValues();
+
+    for (let r = 1; r < data.length; r++) {
+      if (String(data[r][COL.ID - 1]) === String(id)) {
+        const rowNumber = r + 1;
+        sheet.getRange(rowNumber, COL.STATUS).setValue(STATUS_DISPONIVEL);
+        sheet.getRange(rowNumber, COL.RESERVADO_POR).setValue('');
+        sheet.getRange(rowNumber, COL.DATA_RESERVA).setValue('');
+        return jsonOutput_({ ok: true, id: id, status: STATUS_DISPONIVEL });
+      }
+    }
+
+    return jsonOutput_({ ok: false, error: 'Item não encontrado.' });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ===================== UTILITÁRIOS =====================
+
+function getSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    throw new Error('Aba "' + SHEET_NAME + '" não encontrada. Verifique o nome em SHEET_NAME.');
+  }
+  return sheet;
+}
+
+function jsonOutput_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
